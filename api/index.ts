@@ -7,9 +7,64 @@ import { handler } from '../src/server.js';
 const ADMIN_PATH = '/my-vip-99';        // YOUR private Server URL path
 const FRIEND_PATH = '/friend-pass-01';  // YOUR FRIEND'S Server URL path
 const FRIEND_DAILY_SONG_LIMIT = 45;     // <-- CHANGE FRIEND'S DAILY SONG LIMIT HERE
+const SAAVN_UPSTREAM = (process.env.SAAVN_UPSTREAM || '').replace(/\/+$/, '');
 
 let currentDay = new Date().toISOString().slice(0, 10);
 let friendDailyStreams = 0;
+
+async function trySaavnFallback(
+  res: ServerResponse,
+  trackId: string,
+  parsed: URL
+): Promise<boolean> {
+  if (!SAAVN_UPSTREAM || res.headersSent || res.writableEnded) {
+    return false;
+  }
+
+  try {
+    let targetStreamUrl = '';
+
+    if (trackId.startsWith('saavn_')) {
+      const realId = trackId.replace(/^saavn_/, '');
+      targetStreamUrl = `${SAAVN_UPSTREAM}/stream/${encodeURIComponent(realId)}${parsed.search}`;
+    } else {
+      const query = (
+        parsed.searchParams.get('title') ||
+        parsed.searchParams.get('q') ||
+        parsed.searchParams.get('query') ||
+        ''
+      ).trim();
+
+      if (!query) return false;
+
+      const searchRes = await fetch(
+        `${SAAVN_UPSTREAM}/search?q=${encodeURIComponent(query)}`
+      );
+      if (!searchRes.ok) return false;
+
+      const results: any = await searchRes.json();
+      const firstMatch = Array.isArray(results) ? results[0] : results?.results?.[0];
+      if (!firstMatch?.id) return false;
+
+      targetStreamUrl = `${SAAVN_UPSTREAM}/stream/${encodeURIComponent(String(firstMatch.id))}`;
+    }
+
+    const saavnRes = await fetch(targetStreamUrl);
+    if (!saavnRes.ok) return false;
+
+    const body = await saavnRes.text();
+    res.statusCode = saavnRes.status;
+    res.setHeader(
+      'Content-Type',
+      saavnRes.headers.get('content-type') || 'application/json; charset=utf-8'
+    );
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.end(body);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export default async function vercelHandler(req: IncomingMessage, res: ServerResponse): Promise<void> {
   const host = req.headers.host || 'localhost';
@@ -87,16 +142,21 @@ export default async function vercelHandler(req: IncomingMessage, res: ServerRes
     }
   }
 
-  // 3. For /stream/ requests: try HI_RES_LOSSLESS first; if server returns 400, auto-retry with LOSSLESS
+  // 3. For /stream/ requests: try HI_RES_LOSSLESS -> LOSSLESS -> optional Saavn fallback
   if (parsed.pathname.startsWith('/stream/')) {
+    const trackId = parsed.pathname.replace(/^\/stream\//, '');
     const requestedQuality = (parsed.searchParams.get('quality') || '').toUpperCase();
+
+    if (trackId.startsWith('saavn_')) {
+      const handled = await trySaavnFallback(res, trackId, parsed);
+      if (handled) return;
+    }
 
     if (requestedQuality !== 'LOSSLESS') {
       let intercepted400 = false;
       const origWriteHead = res.writeHead.bind(res);
       const origEnd = res.end.bind(res);
 
-      // Temporarily intercept writeHead/end to catch a 400 before sending it to LastWave
       (res as any).writeHead = (statusCode: number, ...args: any[]) => {
         if (statusCode === 400) {
           intercepted400 = true;
@@ -118,63 +178,23 @@ export default async function vercelHandler(req: IncomingMessage, res: ServerRes
       res.writeHead = origWriteHead;
       res.end = origEnd;
 
-      // If the upstream rejected HI_RES_LOSSLESS with 400, immediately retry with 16-bit LOSSLESS
+      // If HI_RES_LOSSLESS returned 400, retry with 16-bit LOSSLESS
       if (intercepted400 && !res.headersSent) {
         parsed.searchParams.set('quality', 'LOSSLESS');
         req.url = `${parsed.pathname}${parsed.search}`;
         res.statusCode = 200;
         await handler(req, res);
       }
-      return;
+    } else {
+      await handler(req, res);
     }
-  }
 
-  await handler(req, res);
-}
-const SAAVN_UPSTREAM = process.env.SAAVN_UPSTREAM || ''; // Your working Saavn module URL
-
-// Inside your /stream/ handler in api/index.ts:
-if (cleanPathname.startsWith('/stream/')) {
-  const trackId = cleanPathname.replace('/stream/', '');
-
-  // 1. Direct JioSaavn track
-  if (trackId.startsWith('saavn_') && SAAVN_UPSTREAM) {
-    const realId = trackId.replace('saavn_', '');
-    const saavnRes = await fetch(`${SAAVN_UPSTREAM}/stream/${realId}${parsed.search}`);
-    const data = await saavnRes.text();
-    res.writeHead(saavnRes.status, {
-      'Content-Type': saavnRes.headers.get('content-type') || 'application/json',
-      'Access-Control-Allow-Origin': '*',
-    });
-    res.end(data);
+    // If lossless still failed before sending headers, try Saavn fallback if configured
+    if (!res.headersSent && res.statusCode >= 400) {
+      await trySaavnFallback(res, trackId, parsed);
+    }
     return;
   }
 
-  // 2. Try Lossless First (HI_RES_LOSSLESS -> LOSSLESS)
-  let streamRes = await fetchUpstreamStream(cleanPathname, parsed.search);
-
-  // 3. If Lossless fails AND you have a Saavn fallback configured, search & stream from Saavn
-  if (!streamRes.ok && SAAVN_UPSTREAM) {
-    const fallbackTitle = parsed.searchParams.get('title') || parsed.searchParams.get('q');
-    if (fallbackTitle) {
-      const searchRes = await fetch(
-        `${SAAVN_UPSTREAM}/search?q=${encodeURIComponent(fallbackTitle)}`
-      );
-      if (searchRes.ok) {
-        const results = await searchRes.json();
-        const firstMatch = Array.isArray(results) ? results[0] : results?.results?.[0];
-        if (firstMatch?.id) {
-          streamRes = await fetch(`${SAAVN_UPSTREAM}/stream/${firstMatch.id}`);
-        }
-      }
-    }
-  }
-
-  const body = await streamRes.text();
-  res.writeHead(streamRes.status, {
-    'Content-Type': streamRes.headers.get('content-type') || 'application/json',
-    'Access-Control-Allow-Origin': '*',
-  });
-  res.end(body);
-  return;
+  await handler(req, res);
 }
