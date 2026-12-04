@@ -1,12 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { handler } from '../src/server.js';
 
-// ==========================================
-// 1. ACCESS CONTROL & DAILY LIMIT SETTINGS
-// ==========================================
-const ADMIN_PATH = '/my-vip-99';        // YOUR private Server URL path
-const FRIEND_PATH = '/friend-pass-01';  // YOUR FRIEND'S Server URL path
-const FRIEND_DAILY_SONG_LIMIT = 45;     // Friend's daily song limit
+const ADMIN_PATH = '/my-vip-99';
+const FRIEND_PATH = '/friend-pass-01';
+const FRIEND_DAILY_SONG_LIMIT = 45;
 
 let currentDay = new Date().toISOString().slice(0, 10);
 let friendDailyStreams = 0;
@@ -15,7 +12,6 @@ export default async function vercelHandler(req: IncomingMessage, res: ServerRes
   const host = req.headers.host || 'localhost';
   const rawParsed = new URL(req.url || '/', `https://${host}`);
 
-  // Allow cron-job.org keep-warm ping without hitting 403
   if (rawParsed.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'text/plain' });
     res.end('ok');
@@ -65,7 +61,7 @@ export default async function vercelHandler(req: IncomingMessage, res: ServerRes
   req.url = `${rawParsed.pathname}${rawParsed.search}`;
   const parsed = rawParsed;
 
-  // 2. Cleanly normalize /search query params
+  // Normalize /search query params
   if (parsed.pathname === '/search') {
     const q = (
       parsed.searchParams.get('q') ||
@@ -91,31 +87,37 @@ export default async function vercelHandler(req: IncomingMessage, res: ServerRes
     return;
   }
 
-  // 3. For /stream/ requests: try HI_RES_LOSSLESS first, auto-retry with LOSSLESS on 400
+  // For /stream/: intercept both writeHead(>=400) and res.statusCode >= 400, then retry as LOSSLESS
   if (parsed.pathname.startsWith('/stream/')) {
     const requestedQuality = (parsed.searchParams.get('quality') || '').toUpperCase();
 
     if (requestedQuality !== 'LOSSLESS') {
-      let intercepted400 = false;
+      let interceptedError = false;
       const origWriteHead = res.writeHead.bind(res);
       const origWrite = res.write.bind(res);
       const origEnd = res.end.bind(res);
 
       (res as any).writeHead = (statusCode: number, ...args: any[]) => {
-        if (statusCode === 400) {
-          intercepted400 = true;
+        if (statusCode >= 400) {
+          interceptedError = true;
           return res;
         }
         return origWriteHead(statusCode, ...args);
       };
 
       (res as any).write = (...args: any[]) => {
-        if (intercepted400) return true;
+        if (interceptedError || res.statusCode >= 400) {
+          interceptedError = true;
+          return true;
+        }
         return origWrite(...args);
       };
 
       (res as any).end = (...args: any[]) => {
-        if (intercepted400) return res;
+        if (interceptedError || res.statusCode >= 400) {
+          interceptedError = true;
+          return res;
+        }
         return origEnd(...args);
       };
 
@@ -126,7 +128,7 @@ export default async function vercelHandler(req: IncomingMessage, res: ServerRes
       res.write = origWrite;
       res.end = origEnd;
 
-      if (intercepted400 && !res.headersSent) {
+      if (interceptedError && !res.headersSent) {
         parsed.searchParams.set('quality', 'LOSSLESS');
         req.url = `${parsed.pathname}${parsed.search}`;
         res.statusCode = 200;
