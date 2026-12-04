@@ -131,3 +131,50 @@ export default async function vercelHandler(req: IncomingMessage, res: ServerRes
 
   await handler(req, res);
 }
+const SAAVN_UPSTREAM = process.env.SAAVN_UPSTREAM || ''; // Your working Saavn module URL
+
+// Inside your /stream/ handler in api/index.ts:
+if (cleanPathname.startsWith('/stream/')) {
+  const trackId = cleanPathname.replace('/stream/', '');
+
+  // 1. Direct JioSaavn track
+  if (trackId.startsWith('saavn_') && SAAVN_UPSTREAM) {
+    const realId = trackId.replace('saavn_', '');
+    const saavnRes = await fetch(`${SAAVN_UPSTREAM}/stream/${realId}${parsed.search}`);
+    const data = await saavnRes.text();
+    res.writeHead(saavnRes.status, {
+      'Content-Type': saavnRes.headers.get('content-type') || 'application/json',
+      'Access-Control-Allow-Origin': '*',
+    });
+    res.end(data);
+    return;
+  }
+
+  // 2. Try Lossless First (HI_RES_LOSSLESS -> LOSSLESS)
+  let streamRes = await fetchUpstreamStream(cleanPathname, parsed.search);
+
+  // 3. If Lossless fails AND you have a Saavn fallback configured, search & stream from Saavn
+  if (!streamRes.ok && SAAVN_UPSTREAM) {
+    const fallbackTitle = parsed.searchParams.get('title') || parsed.searchParams.get('q');
+    if (fallbackTitle) {
+      const searchRes = await fetch(
+        `${SAAVN_UPSTREAM}/search?q=${encodeURIComponent(fallbackTitle)}`
+      );
+      if (searchRes.ok) {
+        const results = await searchRes.json();
+        const firstMatch = Array.isArray(results) ? results[0] : results?.results?.[0];
+        if (firstMatch?.id) {
+          streamRes = await fetch(`${SAAVN_UPSTREAM}/stream/${firstMatch.id}`);
+        }
+      }
+    }
+  }
+
+  const body = await streamRes.text();
+  res.writeHead(streamRes.status, {
+    'Content-Type': streamRes.headers.get('content-type') || 'application/json',
+    'Access-Control-Allow-Origin': '*',
+  });
+  res.end(body);
+  return;
+}
