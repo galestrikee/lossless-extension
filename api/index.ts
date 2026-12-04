@@ -6,7 +6,7 @@ import { handler } from '../src/server.js';
 // ==========================================
 const ADMIN_PATH = '/my-vip-99';        // YOUR private Server URL path
 const FRIEND_PATH = '/friend-pass-01';  // YOUR FRIEND'S Server URL path
-const FRIEND_DAILY_SONG_LIMIT = 25;     // <-- CHANGE FRIEND'S DAILY SONG LIMIT HERE
+const FRIEND_DAILY_SONG_LIMIT = 45;     // <-- CHANGE FRIEND'S DAILY SONG LIMIT HERE
 
 let currentDay = new Date().toISOString().slice(0, 10);
 let friendDailyStreams = 0;
