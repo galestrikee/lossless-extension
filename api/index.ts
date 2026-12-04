@@ -147,12 +147,14 @@ export default async function vercelHandler(req: IncomingMessage, res: ServerRes
   req.url = `${rawParsed.pathname}${rawParsed.search}`;
   const parsed = rawParsed;
 
-  // 2. Intercept /search response so we can cache track ID -> Title/Artist for fallback
+  // 2. Cleanly normalize /search query params without wrapping streaming res.write/res.end
   if (parsed.pathname === '/search') {
     const q = (
       parsed.searchParams.get('q') ||
       parsed.searchParams.get('query') ||
       parsed.searchParams.get('term') ||
+      parsed.searchParams.get('s') ||
+      parsed.searchParams.get('search') ||
       ''
     ).trim();
 
@@ -165,32 +167,8 @@ export default async function vercelHandler(req: IncomingMessage, res: ServerRes
       return;
     }
 
-    if (!parsed.searchParams.get('q')) {
-      parsed.searchParams.set('q', q);
-      req.url = `${parsed.pathname}${parsed.search}`;
-    }
-
-    const chunks: Buffer[] = [];
-    const origWrite = res.write.bind(res);
-    const origEnd = res.end.bind(res);
-
-    (res as any).write = (chunk: any, ...args: any[]) => {
-      if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-      return origWrite(chunk, ...args);
-    };
-
-    (res as any).end = (chunk: any, ...args: any[]) => {
-      if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-      try {
-        const fullText = Buffer.concat(chunks).toString('utf8');
-        const json = JSON.parse(fullText);
-        cacheTrackTitles(extractTrackList(json));
-      } catch {
-        // Ignore non-JSON search responses
-      }
-      return origEnd(chunk, ...args);
-    };
-
+    parsed.searchParams.set('q', q);
+    req.url = `${parsed.pathname}${parsed.search}`;
     await handler(req, res);
     return;
   }
