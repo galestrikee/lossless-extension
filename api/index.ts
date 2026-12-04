@@ -7,10 +7,42 @@ import { handler } from '../src/server.js';
 const ADMIN_PATH = '/my-vip-99';        // YOUR private Server URL path
 const FRIEND_PATH = '/friend-pass-01';  // YOUR FRIEND'S Server URL path
 const FRIEND_DAILY_SONG_LIMIT = 45;     // <-- CHANGE FRIEND'S DAILY SONG LIMIT HERE
-const SAAVN_UPSTREAM = (process.env.SAAVN_UPSTREAM || '').replace(/\/+$/, '');
+const SAAVN_UPSTREAM = (process.env.SAAVN_UPSTREAM || 'https://msccc.songlefang44.workers.dev').replace(/\/+$/, '');
 
 let currentDay = new Date().toISOString().slice(0, 10);
 let friendDailyStreams = 0;
+
+// In-memory cache mapping track IDs from /search -> "Title Artist" for fallback lookup
+const trackTitleCache = new Map<string, string>();
+
+function extractTrackList(payload: any): any[] {
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload?.results)) return payload.results;
+  if (Array.isArray(payload?.tracks)) return payload.tracks;
+  if (Array.isArray(payload?.data)) return payload.data;
+  return [];
+}
+
+function cacheTrackTitles(items: any[]) {
+  for (const item of items) {
+    if (!item?.id) continue;
+    const title = item.title || item.name || '';
+    const artist =
+      typeof item.artist === 'string'
+        ? item.artist
+        : Array.isArray(item.artists)
+        ? item.artists.map((a: any) => a?.name || a).join(' ')
+        : item.artist?.name || '';
+    const combined = `${title} ${artist}`.trim();
+    if (combined) {
+      trackTitleCache.set(String(item.id), combined);
+      if (trackTitleCache.size > 1000) {
+        const oldestKey = trackTitleCache.keys().next().value;
+        if (oldestKey) trackTitleCache.delete(oldestKey);
+      }
+    }
+  }
+}
 
 async function trySaavnFallback(
   res: ServerResponse,
@@ -32,6 +64,7 @@ async function trySaavnFallback(
         parsed.searchParams.get('title') ||
         parsed.searchParams.get('q') ||
         parsed.searchParams.get('query') ||
+        trackTitleCache.get(trackId) ||
         ''
       ).trim();
 
@@ -42,8 +75,9 @@ async function trySaavnFallback(
       );
       if (!searchRes.ok) return false;
 
-      const results: any = await searchRes.json();
-      const firstMatch = Array.isArray(results) ? results[0] : results?.results?.[0];
+      const rawJson = await searchRes.json();
+      const matches = extractTrackList(rawJson);
+      const firstMatch = matches[0];
       if (!firstMatch?.id) return false;
 
       targetStreamUrl = `${SAAVN_UPSTREAM}/stream/${encodeURIComponent(String(firstMatch.id))}`;
@@ -71,7 +105,6 @@ export default async function vercelHandler(req: IncomingMessage, res: ServerRes
   const rawParsed = new URL(req.url || '/', `https://${host}`);
   const today = new Date().toISOString().slice(0, 10);
 
-  // Reset friend's daily stream counter automatically on a new UTC day
   if (today !== currentDay) {
     currentDay = today;
     friendDailyStreams = 0;
@@ -80,14 +113,12 @@ export default async function vercelHandler(req: IncomingMessage, res: ServerRes
   let cleanPathname = rawParsed.pathname;
   let isFriend = false;
 
-  // Check if the request uses your Admin path or your Friend's path
   if (cleanPathname === ADMIN_PATH || cleanPathname.startsWith(`${ADMIN_PATH}/`)) {
     cleanPathname = cleanPathname.slice(ADMIN_PATH.length) || '/';
   } else if (cleanPathname === FRIEND_PATH || cleanPathname.startsWith(`${FRIEND_PATH}/`)) {
     cleanPathname = cleanPathname.slice(FRIEND_PATH.length) || '/';
     isFriend = true;
   } else {
-    // Block root URL & any unauthorized paths
     res.writeHead(403, {
       'Content-Type': 'application/json; charset=utf-8',
       'Access-Control-Allow-Origin': '*',
@@ -96,7 +127,6 @@ export default async function vercelHandler(req: IncomingMessage, res: ServerRes
     return;
   }
 
-  // Enforce daily stream limit on your friend's path (counts /stream/ requests only)
   if (isFriend && cleanPathname.startsWith('/stream/')) {
     if (friendDailyStreams >= FRIEND_DAILY_SONG_LIMIT) {
       res.writeHead(429, {
@@ -113,12 +143,11 @@ export default async function vercelHandler(req: IncomingMessage, res: ServerRes
     friendDailyStreams++;
   }
 
-  // Rebuild req.url without the secret path prefix so ../src/server.js sees normal routes
   rawParsed.pathname = cleanPathname;
   req.url = `${rawParsed.pathname}${rawParsed.search}`;
   const parsed = rawParsed;
 
-  // 2. Handle empty or ?query= /search calls cleanly so they never return 400
+  // 2. Intercept /search response so we can cache track ID -> Title/Artist for fallback
   if (parsed.pathname === '/search') {
     const q = (
       parsed.searchParams.get('q') ||
@@ -140,9 +169,33 @@ export default async function vercelHandler(req: IncomingMessage, res: ServerRes
       parsed.searchParams.set('q', q);
       req.url = `${parsed.pathname}${parsed.search}`;
     }
+
+    const chunks: Buffer[] = [];
+    const origWrite = res.write.bind(res);
+    const origEnd = res.end.bind(res);
+
+    (res as any).write = (chunk: any, ...args: any[]) => {
+      if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      return origWrite(chunk, ...args);
+    };
+
+    (res as any).end = (chunk: any, ...args: any[]) => {
+      if (chunk) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      try {
+        const fullText = Buffer.concat(chunks).toString('utf8');
+        const json = JSON.parse(fullText);
+        cacheTrackTitles(extractTrackList(json));
+      } catch {
+        // Ignore non-JSON search responses
+      }
+      return origEnd(chunk, ...args);
+    };
+
+    await handler(req, res);
+    return;
   }
 
-  // 3. For /stream/ requests: try HI_RES_LOSSLESS -> LOSSLESS -> optional Saavn fallback
+  // 3. For /stream/ requests: try HI_RES_LOSSLESS -> LOSSLESS -> Saavn fallback
   if (parsed.pathname.startsWith('/stream/')) {
     const trackId = parsed.pathname.replace(/^\/stream\//, '');
     const requestedQuality = (parsed.searchParams.get('quality') || '').toUpperCase();
@@ -152,46 +205,51 @@ export default async function vercelHandler(req: IncomingMessage, res: ServerRes
       if (handled) return;
     }
 
-    if (requestedQuality !== 'LOSSLESS') {
-      let intercepted400 = false;
-      const origWriteHead = res.writeHead.bind(res);
-      const origEnd = res.end.bind(res);
+    let interceptedError = false;
+    const origWriteHead = res.writeHead.bind(res);
+    const origEnd = res.end.bind(res);
 
-      (res as any).writeHead = (statusCode: number, ...args: any[]) => {
-        if (statusCode === 400) {
-          intercepted400 = true;
-          return res;
-        }
-        return origWriteHead(statusCode, ...args);
-      };
-
-      (res as any).end = (...args: any[]) => {
-        if (intercepted400) {
-          return res;
-        }
-        return origEnd(...args);
-      };
-
-      await handler(req, res);
-
-      // Restore original response methods
-      res.writeHead = origWriteHead;
-      res.end = origEnd;
-
-      // If HI_RES_LOSSLESS returned 400, retry with 16-bit LOSSLESS
-      if (intercepted400 && !res.headersSent) {
-        parsed.searchParams.set('quality', 'LOSSLESS');
-        req.url = `${parsed.pathname}${parsed.search}`;
-        res.statusCode = 200;
-        await handler(req, res);
+    // Intercept 400/404/500 errors from handler(req, res) before headers are committed
+    (res as any).writeHead = (statusCode: number, ...args: any[]) => {
+      if (statusCode >= 400) {
+        interceptedError = true;
+        return res;
       }
-    } else {
+      return origWriteHead(statusCode, ...args);
+    };
+
+    (res as any).end = (...args: any[]) => {
+      if (interceptedError) {
+        return res;
+      }
+      return origEnd(...args);
+    };
+
+    await handler(req, res);
+
+    // If HI_RES_LOSSLESS failed with an error, retry once with 16-bit LOSSLESS
+    if (interceptedError && requestedQuality !== 'LOSSLESS' && !res.headersSent) {
+      interceptedError = false;
+      parsed.searchParams.set('quality', 'LOSSLESS');
+      req.url = `${parsed.pathname}${parsed.search}`;
+      res.statusCode = 200;
       await handler(req, res);
     }
 
-    // If lossless still failed before sending headers, try Saavn fallback if configured
-    if (!res.headersSent && res.statusCode >= 400) {
-      await trySaavnFallback(res, trackId, parsed);
+    // Restore original methods
+    res.writeHead = origWriteHead;
+    res.end = origEnd;
+
+    // If lossless still failed, automatically fall back to SAAVN_UPSTREAM using cached title
+    if (interceptedError && !res.headersSent) {
+      const fallbackOk = await trySaavnFallback(res, trackId, parsed);
+      if (!fallbackOk) {
+        origWriteHead(404, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Access-Control-Allow-Origin': '*',
+        });
+        origEnd(JSON.stringify({ error: 'Stream unavailable on both Lossless and Saavn.' }));
+      }
     }
     return;
   }
